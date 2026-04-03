@@ -1,0 +1,472 @@
+#!/usr/bin/env node
+/**
+ * react-generate-skeleton CLI
+ *
+ * Visits your running app at every breakpoint, captures all named <Skeleton>
+ * components, and writes responsive bones JSON files to disk.
+ *
+ * Usage:
+ *   npx react-generate-skeleton build [url] [options]
+ *   npx react-generate-skeleton build                          ← auto-detects your dev server
+ *   npx react-generate-skeleton build http://localhost:5173     ← explicit URL
+ *   npx react-generate-skeleton build http://localhost:3000/blog http://localhost:3000/shop
+ *
+ * Options:
+ *   --out <dir>          Where to write .bones.json files (default: auto-detected)
+ *   --breakpoints <bp>   Viewport widths to capture, comma-separated (default: 375,768,1280)
+ *   --wait <ms>          Extra ms to wait after page load (default: 800)
+ *
+ * Requires playwright:
+ *   npm install -D playwright && npx playwright install chromium
+ */
+
+import { writeFileSync, mkdirSync, existsSync, readFileSync } from 'fs'
+import { resolve, join, dirname } from 'path'
+import { fileURLToPath } from 'url'
+import http from 'http'
+import https from 'https'
+
+const args = process.argv.slice(2)
+const command = args[0]
+
+if (!command || command === '--help' || command === '-h') {
+  printHelp()
+  process.exit(0)
+}
+
+if (command !== 'build') {
+  console.error(`react-generate-skeleton: unknown command "${command}". Try: npx react-generate-skeleton build`)
+  process.exit(1)
+}
+
+// ── Parse args ────────────────────────────────────────────────────────────────
+
+const urls = []
+// Auto-detect: prefer ./src/bones for projects with a src/ directory (Next.js, Vite, etc.)
+let outDir = existsSync(resolve(process.cwd(), 'src')) ? './src/bones' : './bones'
+let breakpoints = null // null = auto-detect
+let waitMs = 800
+
+for (let i = 1; i < args.length; i++) {
+  if (args[i] === '--out') {
+    outDir = args[++i]
+  } else if (args[i] === '--breakpoints') {
+    breakpoints = args[++i].split(',').map(Number).filter(n => n > 0)
+  } else if (args[i] === '--wait') {
+    waitMs = Math.max(0, Number(args[++i]) || 800)
+  } else if (!args[i].startsWith('--')) {
+    urls.push(args[i])
+  }
+}
+
+// ── Auto-detect breakpoints from Tailwind ────────────────────────────────────
+
+/** Tailwind v4 default breakpoints */
+const TAILWIND_DEFAULTS = [640, 768, 1024, 1280, 1536]
+
+async function detectTailwindBreakpoints() {
+  // Check for Tailwind v4 (CSS-based config)
+  const cssConfigPaths = [
+    'src/app/globals.css',
+    'src/globals.css',
+    'app/globals.css',
+    'styles/globals.css',
+    'src/index.css',
+    'index.css',
+  ]
+
+  for (const p of cssConfigPaths) {
+    const full = resolve(process.cwd(), p)
+    if (!existsSync(full)) continue
+    try {
+      const css = readFileSync(full, 'utf-8')
+      if (css.includes('@import "tailwindcss"') || css.includes("@import 'tailwindcss'") || css.includes('@tailwind')) {
+        return TAILWIND_DEFAULTS
+      }
+    } catch {}
+  }
+
+  // Check for tailwind in package.json dependencies
+  try {
+    const pkgPath = resolve(process.cwd(), 'package.json')
+    if (existsSync(pkgPath)) {
+      const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8'))
+      const allDeps = { ...pkg.dependencies, ...pkg.devDependencies }
+      if (allDeps['tailwindcss']) return TAILWIND_DEFAULTS
+    }
+  } catch {}
+
+  return null
+}
+
+if (!breakpoints) {
+  const tw = await detectTailwindBreakpoints()
+  if (tw) {
+    // Add mobile (375) as the smallest breakpoint since Tailwind's start at 640
+    breakpoints = [375, ...tw]
+    process.stdout.write(`  react-generate-skeleton: detected Tailwind — using breakpoints: ${breakpoints.join(', ')}px\n`)
+  } else {
+    breakpoints = [375, 768, 1280]
+  }
+}
+
+// ── Auto-detect dev server ────────────────────────────────────────────────────
+
+/**
+ * Check if a URL is responding. Returns true if we get any HTTP response
+ * (even 4xx/5xx — we just want to know something is listening).
+ */
+function probe(url) {
+  return new Promise(resolve => {
+    const mod = url.startsWith('https') ? https : http
+    const req = mod.get(url, { timeout: 1500 }, res => {
+      res.destroy()
+      resolve(true)
+    })
+    req.on('error', () => resolve(false))
+    req.on('timeout', () => { req.destroy(); resolve(false) })
+  })
+}
+
+/** Common dev server ports in priority order */
+const DEV_PORTS = [3000, 3001, 3002, 5173, 5174, 4321, 8080, 8000, 4200, 8888]
+
+async function detectDevServer() {
+  for (const port of DEV_PORTS) {
+    const url = `http://localhost:${port}`
+    const ok = await probe(url)
+    if (ok) return url
+  }
+  return null
+}
+
+if (urls.length === 0) {
+  process.stdout.write('  react-generate-skeleton: no URL provided — scanning for dev server...')
+  const detected = await detectDevServer()
+  if (detected) {
+    process.stdout.write(` found ${detected}\n`)
+    urls.push(detected)
+  } else {
+    process.stdout.write(' none found\n\n')
+    console.error(
+      '  react-generate-skeleton: could not find a running dev server.\n\n' +
+      '  Start your dev server first, then run:\n' +
+      '    npx react-generate-skeleton build\n\n' +
+      '  Or pass your URL explicitly:\n' +
+      '    npx react-generate-skeleton build http://localhost:3000\n'
+    )
+    process.exit(1)
+  }
+}
+
+// ── Load playwright ───────────────────────────────────────────────────────────
+
+let chromium
+try {
+  const pw = await import('playwright')
+  chromium = pw.chromium
+} catch {
+  console.error(
+    '\nreact-generate-skeleton: playwright not found.\n\n' +
+    'Install it:\n' +
+    '  npm install -D playwright\n' +
+    '  npx playwright install chromium\n'
+  )
+  process.exit(1)
+}
+
+// ── Capture ───────────────────────────────────────────────────────────────────
+
+console.log(`\n  \x1b[1m💀 react-generate-skeleton build\x1b[0m`)
+console.log(`  \x1b[2m${'─'.repeat(50)}\x1b[0m`)
+console.log(`  \x1b[2mbreakpoints\x1b[0m  ${breakpoints.join(', ')}px`)
+console.log(`  \x1b[2moutput\x1b[0m       ${outDir}\n`)
+
+let browser
+try {
+  browser = await chromium.launch()
+} catch (e) {
+  if (e.message.includes("Executable doesn't exist")) {
+    console.log('  react-generate-skeleton: installing chromium...\n')
+    const { execSync } = await import('child_process')
+    const { createRequire } = await import('module')
+    const require = createRequire(import.meta.url)
+    const pwPath = dirname(require.resolve('playwright/package.json'))
+    const playwrightCli = join(pwPath, 'cli.js')
+    execSync(`node "${playwrightCli}" install chromium`, { stdio: 'inherit' })
+    browser = await chromium.launch()
+  } else {
+    throw e
+  }
+}
+const page = await browser.newPage()
+
+// Set build mode flag before any page loads so <Skeleton fixture={...}> renders mock content
+await page.addInitScript(() => {
+  window.__REACT_GENERATE_SKELETON_BUILD = true
+})
+
+// { [skeletonName]: { breakpoints: { [width]: SkeletonResult } } }
+const collected = {}
+
+// Crawl: discover all internal links starting from the provided URLs
+const visited = new Set()
+const toVisit = [...urls]
+
+async function capturePage(pageUrl) {
+  const pageSkeletons = new Map()
+  const shortPath = pageUrl.replace(new URL(pageUrl).origin, '') || '/'
+  console.log(`  ${shortPath}`)
+
+  for (const width of breakpoints) {
+    await page.setViewportSize({ width, height: 900 })
+
+    try {
+      await page.goto(pageUrl, { waitUntil: 'networkidle', timeout: 15_000 })
+    } catch {
+      // networkidle can timeout on heavy pages — still try to capture
+    }
+
+    // Wait for React to render
+    if (waitMs > 0) await page.waitForTimeout(waitMs)
+
+    // Find [data-react-generate-skeleton] elements and extract bones using the real snapshotBones function
+    const bones = await page.evaluate(() => {
+      const fn = window.__REACT_GENERATE_SKELETON_SNAPSHOT
+      if (!fn) return {}
+
+      const elements = document.querySelectorAll('[data-react-generate-skeleton]')
+      const results = {}
+      const duplicates = []
+
+      for (const el of elements) {
+        const name = el.getAttribute('data-react-generate-skeleton')
+        if (!name) continue
+
+        // Only capture the first occurrence of each name — duplicates are skipped
+        if (results[name]) {
+          duplicates.push(name)
+          continue
+        }
+
+        // Read snapshotConfig from data attribute
+        const configStr = el.getAttribute('data-react-generate-skeleton-config')
+        const config = configStr ? JSON.parse(configStr) : undefined
+
+        // Target the inner wrapper div that contains the fixture content
+        const target = el.firstElementChild
+        if (!target) continue
+
+        try {
+          results[name] = fn(target, name, config)
+        } catch {
+          // skip on error
+        }
+      }
+
+      // Surface duplicate names so the user can fix them
+      if (duplicates.length > 0) {
+        results.__duplicates = [...new Set(duplicates)]
+      }
+
+      return results
+    })
+
+    // Warn about duplicate skeleton names
+    if (bones.__duplicates) {
+      for (const dup of bones.__duplicates) {
+        console.log(`    ⚠  Duplicate name "${dup}" — only the first occurrence was captured`)
+      }
+      delete bones.__duplicates
+    }
+
+    const names = Object.keys(bones)
+
+    if (names.length === 0) {
+      continue
+    }
+
+    for (const name of names) {
+      collected[name] ??= { breakpoints: {} }
+      collected[name].breakpoints[width] = bones[name]
+      const boneCount = bones[name].bones?.length ?? 0
+      if (!pageSkeletons.has(name)) {
+        pageSkeletons.set(name, { counts: [] })
+      }
+      pageSkeletons.get(name).counts.push(boneCount)
+    }
+  }
+
+  // Print grouped summary for this page
+  if (pageSkeletons.size === 0) {
+    console.log(`    –  No skeletons found`)
+  } else {
+    for (const [name, info] of pageSkeletons) {
+      const min = Math.min(...info.counts)
+      const max = Math.max(...info.counts)
+      const boneStr = min === max
+        ? `${min} bones`
+        : `${min} → ${max} bones (responsive)`
+      console.log(`    ✓  ${name.padEnd(24)} ${boneStr}`)
+    }
+  }
+}
+
+// Discover internal links from a page
+async function discoverLinks(pageUrl) {
+  try {
+    await page.goto(pageUrl, { waitUntil: 'networkidle', timeout: 15_000 })
+  } catch {}
+  if (waitMs > 0) await page.waitForTimeout(waitMs)
+
+  const origin = new URL(pageUrl).origin
+  const links = await page.evaluate((orig) => {
+    return [...document.querySelectorAll('a[href]')]
+      .map(a => a.href)
+      .filter(href => href.startsWith(orig))
+      .map(href => {
+        const u = new URL(href)
+        u.hash = ''
+        u.search = ''
+        return u.toString()
+      })
+  }, origin)
+
+  return [...new Set(links)]
+}
+
+// Crawl all pages
+const startUrl = urls[0]
+const startOrigin = new URL(startUrl).origin
+
+console.log(`  \x1b[2mCrawling ${startOrigin}\x1b[0m\n`)
+
+// Discover links from starting URLs
+for (const url of urls) {
+  if (!visited.has(url)) {
+    const links = await discoverLinks(url)
+    for (const link of links) {
+      if (!visited.has(link) && !toVisit.includes(link)) {
+        toVisit.push(link)
+      }
+    }
+  }
+}
+
+// Visit all discovered pages
+for (const pageUrl of toVisit) {
+  if (visited.has(pageUrl)) continue
+  visited.add(pageUrl)
+  await capturePage(pageUrl)
+}
+
+await browser.close()
+
+// ── Write files ───────────────────────────────────────────────────────────────
+
+if (Object.keys(collected).length === 0) {
+  console.error(
+    '\n  react-generate-skeleton: nothing captured.\n\n' +
+    '  Make sure your components have <Skeleton name="my-component" loading={false}>\n' +
+    '  so react-generate-skeleton can snapshot them before the CLI reads the registry.\n'
+  )
+  process.exit(1)
+}
+
+// ── Validate bones before writing ────────────────────────────────────────────
+let hasWarnings = false
+for (const [name, data] of Object.entries(collected)) {
+  for (const [bp, result] of Object.entries(data.breakpoints)) {
+    const bones = result.bones
+    if (!bones || bones.length === 0) continue
+    const maxRight = Math.max(...bones.map(b => b.x + b.w))
+    if (maxRight < 50) {
+      if (!hasWarnings) {
+        console.log(`\n  \x1b[33m⚠  Bone coverage warnings:\x1b[0m`)
+        hasWarnings = true
+      }
+      console.log(`     "${name}" at ${bp}px: bones only cover ${maxRight.toFixed(0)}% of container width`)
+      console.log(`     This usually means the skeleton was captured from a container wider than its content.`)
+      console.log(`     Check that the element rendered inside <Skeleton name="${name}"> fills its container.\n`)
+    }
+  }
+}
+
+const outputDir = resolve(process.cwd(), outDir)
+mkdirSync(outputDir, { recursive: true })
+
+console.log(`\n  \x1b[2m${'─'.repeat(50)}\x1b[0m`)
+console.log(`  \x1b[1mWriting files\x1b[0m\n`)
+for (const [name, data] of Object.entries(collected)) {
+  const outPath = join(outputDir, `${name}.bones.json`)
+  writeFileSync(outPath, JSON.stringify(data, null, 2))
+  const bpCount = Object.keys(data.breakpoints).length
+  console.log(`  \x1b[32m→\x1b[0m ${name}.bones.json  \x1b[2m(${bpCount} breakpoint${bpCount !== 1 ? 's' : ''})\x1b[0m`)
+}
+
+// ── Generate registry.js ─────────────────────────────────────────────────────
+const names = Object.keys(collected)
+const registryLines = [
+  '"use client"',
+  '// Auto-generated by `npx react-generate-skeleton build` — do not edit',
+  "import { registerBones } from 'react-generate-skeleton'",
+  '',
+]
+for (const name of names) {
+  const varName = '_' + name.replace(/[^a-zA-Z0-9]/g, '_')
+  registryLines.push(`import ${varName} from './${name}.bones.json'`)
+}
+registryLines.push('')
+registryLines.push('registerBones({')
+for (const name of names) {
+  const varName = '_' + name.replace(/[^a-zA-Z0-9]/g, '_')
+  registryLines.push(`  "${name}": ${varName},`)
+}
+registryLines.push('})')
+registryLines.push('')
+
+const registryPath = join(outputDir, 'registry.js')
+writeFileSync(registryPath, registryLines.join('\n'))
+console.log(`  \x1b[32m→\x1b[0m registry.js  \x1b[2m(${names.length} skeleton${names.length !== 1 ? 's' : ''})\x1b[0m`)
+
+const count = names.length
+console.log(`\n  \x1b[32m\x1b[1m💀 ${count} skeleton${count !== 1 ? 's' : ''} captured.\x1b[0m\n`)
+console.log(`  \x1b[2mAdd once to your app entry:\x1b[0m  import '${outDir}/registry'`)
+console.log(`  \x1b[2mThen just use:\x1b[0m              <Skeleton name="..." loading={isLoading}>\n`)
+
+
+// ── Help ──────────────────────────────────────────────────────────────────────
+
+function printHelp() {
+  console.log(`
+  react-generate-skeleton build [url] [options]
+
+  Visits your app in a headless browser, captures all named <Skeleton>
+  components, and writes .bones.json files + a registry to disk.
+
+  Auto-detects your dev server if no URL is given (scans ports 3000, 5173, etc.).
+
+  Options:
+    --out <dir>          Output directory             (default: ./src/bones)
+    --breakpoints <bp>   Comma-separated px widths    (default: 375,768,1280)
+    --wait <ms>          Extra wait after page load   (default: 800)
+
+  Examples:
+    npx react-generate-skeleton build
+    npx react-generate-skeleton build http://localhost:5173
+    npx react-generate-skeleton build --breakpoints 390,820,1440 --out ./public/bones
+
+  Setup:
+    1. Wrap your component:
+       <Skeleton name="blog-card" loading={isLoading}>
+         <BlogCard />
+       </Skeleton>
+
+    2. Run: npx react-generate-skeleton build
+
+    3. Import the registry once in your app entry:
+       import './bones/registry'
+
+    Done. Every <Skeleton name="..."> auto-resolves its bones.
+`)
+}

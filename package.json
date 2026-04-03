@@ -1,0 +1,76 @@
+{
+  "name": "react-generate-skeleton",
+  "version": "1.0.4",
+  "description": "",
+  "main": "./lib/index.js",
+  "module": "./lib/esm/index.js",
+  "types": "./lib/index.d.ts",
+  "typesVersions": {
+    "*": {
+      "*": [
+        "./lib/*",
+        "./*"
+      ]
+    }
+  },
+  "exports": {
+    ".": {
+      "require": {
+        "types": "./lib/index.d.ts",
+        "default": "./lib/index.js"
+      },
+      "import": {
+        "types": "./lib/index.d.mts",
+        "default": "./lib/esm/index.js"
+      }
+    }
+  },
+  "bin": {
+    "react-generate-skeleton": "bin/cli.js"
+  },
+  "scripts": {
+    "build": "tsup -d lib --format esm,cjs --dts --legacy-output --target=es2017 --platform=browser",
+    "watch": "npm run build -- --watch src",
+    "prepublishOnly": "npm run build",
+    "lint": "tsc",
+    "start": "esno src/index.ts",
+    "test": "vitest",
+    "verify-commit": "verify-commit-msg",
+    "prepare": "git-scm-hooks",
+    "release": "bumpp -r && npm publish"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "optionalDependencies": {
+    "@chenglou/pretext": "^0.0.3"
+  },
+  "peerDependencies": {
+    "react": ">=18"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "dependencies": {
+    "playwright": "^1.58.2"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.37",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "react": "^19.0.0",
+    "bumpp": "^9.11.1",
+    "git-scm-hooks": "^0.0.7",
+    "tsup": "^8.5.1",
+    "typescript": "^5.9.3"
+  },
+  "git-hooks": {
+    "pre-commit": "npm run lint"
+  },
+  "files": [
+    "lib",
+    "bin"
+  ]
+}
